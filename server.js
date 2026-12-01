@@ -7,7 +7,8 @@ const UPKEY = process.env.PLAN_UPSTREAM_KEY || KEY; // sent (server to server) w
 const PUB = path.join(__dirname, 'public');
 const PLAN_FILE = path.join(process.env.TMPDIR || '/tmp', 'skydeck-livemap-plan.json');
 const UA = { 'User-Agent': 'SkyDeckLiveMapOrbit/1.0 (personal wx wall map)' };
-const UP = process.env.PLAN_UPSTREAM || ''; // share flight plans with the main Live Map (its email inbound)
+const HOME = (process.env.HOME_AIRPORT || 'KPAH').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4) || 'KPAH'; // idle spotlight airport
+const UP = (process.env.PLAN_UPSTREAM || '').replace(/\/+$/, ''); // share flight plans with the main Live Map (its email inbound)
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const MIN = 6e4, iso = t => (t ? new Date(t).toISOString() : null), sec = ms => Math.max(0, Math.round(ms / 1000));
 // How old fallback data may get before we stop serving it and report an outage instead.
@@ -112,58 +113,106 @@ async function locate(tok, airportOnly) {
   return null;
 }
 // ---------- Flight plan parsing ----------
-const STOP = new Set('THE AND FOR FROM WITH YOUR THIS THAT DCT DIRECT ROUTE TIME DATE ETD ETA ETE UTC GMT CDT CST EDT EST MDT MST PDT PST FUEL PLAN TRIP FLIGHT NOTE SENT VIA ALT TAS GPH SPEED KTS NM DEP DEST ARR DEPART DEPARTURE DESTINATION ARRIVAL ARRIVE AIRCRAFT TYPE PILOT FWD RE FW VFR IFR MVFR LIFR CRUISE RULES REMARKS SUBJECT TO CC BCC PM AM ONLY LOCAL ZULU ON AT IN OF TOTAL HRS HR MIN'.split(' '));
-const ZONES = { UTC: 0, GMT: 0, Z: 0, CDT: -5, CST: -6, EDT: -4, EST: -5, MDT: -6, MST: -7, PDT: -7, PST: -8 };
-function parseTime(s, ref) { // returns ms or null
-  if (!s) return null; s = s.trim();
-  let m = s.match(/(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})(?::\d{2})?\s*(Z|UTC|[+-]\d{2}:?\d{2}|[A-Z]{3})?/i);
-  let Y, Mo, D, h, mi, z;
-  if (m) { [, Y, Mo, D, h, mi, z] = m; }
-  else if ((m = s.match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\s*(?:at\s*)?(\d{1,2}):?(\d{2})\s*(AM|PM)?\s*(Z|UTC|GMT|[CEMP][SD]T|LOCAL)?/i))) { Mo = m[1]; D = m[2]; Y = m[3]; h = m[4]; mi = m[5]; if (m[6]) h = (+h % 12) + (/p/i.test(m[6]) ? 12 : 0); z = m[7]; }
-  else if ((m = s.match(/\b(\d{1,2}):?(\d{2})\s*(AM|PM)?\s*(Z|UTC|GMT|[CEMP][SD]T|LOCAL)?\b/i))) { h = m[1]; mi = m[2]; if (m[3]) h = (+h % 12) + (/p/i.test(m[3]) ? 12 : 0); z = m[4]; }
-  else return null;
-  if (+h > 23 || +mi > 59) return null;
-  z = (z || 'CDT').toUpperCase(); let off;
-  if (/^[+-]/.test(z)) { const zz = z.replace(':', ''); off = (+zz.slice(0, 3)) + Math.sign(+zz.slice(0, 3) || 1) * (+zz.slice(3) / 60); }
-  else off = ZONES[z] ?? (isCentralDST(ref) ? -5 : -6);
-  const now = new Date(ref);
-  Y = Y ? (+Y < 100 ? 2000 + +Y : +Y) : now.getUTCFullYear();
-  if (Mo) { let t = Date.UTC(Y, +Mo - 1, +D, +h, +mi) - off * 36e5; return t; }
-  // time only: choose the occurrence nearest to now (within -12h..+36h)
-  let t = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), +h, +mi) - off * 36e5;
-  while (t < ref - 3 * 36e5) t += 864e5; while (t > ref + 36 * 36e5) t -= 864e5; return t;
+const STOP = new Set('CT ET MT PT THE AND FOR FROM WITH YOUR THIS THAT DCT DIRECT ROUTE TIME DATE ETD ETA ETE UTC GMT CDT CST EDT EST MDT MST PDT PST FUEL PLAN TRIP FLIGHT NOTE SENT VIA ALT TAS GPH SPEED KTS NM DEP DEST ARR DEPART DEPARTURE DESTINATION ARRIVAL ARRIVE AIRCRAFT TYPE PILOT FWD RE FW VFR IFR MVFR LIFR CRUISE RULES REMARKS SUBJECT TO CC BCC PM AM ONLY LOCAL ZULU ON AT IN OF TOTAL HRS HR MIN'.split(' '));
+const ZONES = { UTC: 0, GMT: 0, Z: 0, ZULU: 0, CDT: -5, CST: -6, EDT: -4, EST: -5, MDT: -6, MST: -7, PDT: -7, PST: -8 };
+// Zone words that are not a fixed offset: resolved for the date in question, so CST/CDT (etc.) is always right.
+const TZNAMES = { CT: 'America/Chicago', ET: 'America/New_York', MT: 'America/Denver', PT: 'America/Los_Angeles' };
+// A plan time with NO zone is read as wall-clock time here (never a hard-coded "CDT").
+const PLAN_TZ = (() => { const z = process.env.PLAN_TZ || 'America/Chicago'; try { new Intl.DateTimeFormat('en-US', { timeZone: z }); return z; } catch { console.warn('[plan] bad PLAN_TZ, using America/Chicago'); return 'America/Chicago'; } })();
+const DEFAULT_TAS = (() => { const v = +process.env.DEFAULT_TAS; return v >= 60 && v <= 700 ? v : 400; })(); // kt; CJ3-class default, used only when a plan gives no ETA, ETE or TAS
+function tzOffset(tz, t) { // hours east of UTC in IANA zone tz at instant t
+  const o = {}; for (const x of new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }).formatToParts(new Date(t))) o[x.type] = +x.value;
+  return (Date.UTC(o.year, o.month - 1, o.day, o.hour % 24, o.minute) - Math.floor(t / 6e4) * 6e4) / 36e5;
 }
-function isCentralDST(t) { const s = new Date(t).toLocaleString('en-US', { timeZone: 'America/Chicago', timeZoneName: 'short' }); return /CDT/.test(s); }
+function wallToUtc(tz, Y, Mo, D, h, mi) { const w = Date.UTC(Y, Mo - 1, D, h, mi); let t = w - tzOffset(tz, w) * 36e5; return w - tzOffset(tz, t) * 36e5; }
+const ZRE = '(Z|ZULU|UTC|GMT|[CEMP][SD]?T|LOCAL|[+-]\\d{2}:?\\d{2})';
+const T_ISO = new RegExp('(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{1,2}):(\\d{2})(?::\\d{2})?\\s*' + ZRE + '?(?![A-Za-z])', 'i');
+const T_MDY = new RegExp('(\\d{1,2})\\/(\\d{1,2})(?:\\/(\\d{2,4}))?\\s*(?:at\\s*)?(\\d{1,2}):?(\\d{2})\\s*(AM|PM)?\\s*' + ZRE + '?(?![A-Za-z])', 'i');
+const T_HM = new RegExp('\\b(\\d{1,2}):?(\\d{2})\\s*(AM|PM)?\\s*' + ZRE + '?(?![A-Za-z])', 'i');
+// Returns { t (ms UTC), zone, assumed } or null. assumed = the text gave no zone, so PLAN_TZ was used.
+function parseTimeEx(s, ref) {
+  if (!s) return null; s = s.trim();
+  let m, Y, Mo, D, h, mi, z, ap;
+  if ((m = s.match(T_ISO))) { [, Y, Mo, D, h, mi, z] = m; }
+  else if ((m = s.match(T_MDY))) { [, Mo, D, Y, h, mi, ap, z] = m; }
+  else if ((m = s.match(T_HM))) { [, h, mi, ap, z] = m; }
+  else return null;
+  if (ap) h = (+h % 12) + (/p/i.test(ap) ? 12 : 0);
+  h = +h; mi = +mi; if (h > 23 || mi > 59) return null;
+  z = (z || '').toUpperCase(); const assumed = !z || z === 'LOCAL';
+  let conv, zone;
+  if (/^[+-]/.test(z)) { const zz = z.replace(':', ''), off = (zz[0] === '-' ? -1 : 1) * (+zz.slice(1, 3) + +zz.slice(3) / 60); conv = (y, mo, d) => Date.UTC(y, mo - 1, d, h, mi) - off * 36e5; zone = z; }
+  else if (z in ZONES) { conv = (y, mo, d) => Date.UTC(y, mo - 1, d, h, mi) - ZONES[z] * 36e5; zone = z; }
+  else { const tz = TZNAMES[z] || PLAN_TZ; conv = (y, mo, d) => wallToUtc(tz, y, mo, d, h, mi); zone = tz; }
+  const now = new Date(ref);
+  if (Mo) {
+    if (+Mo < 1 || +Mo > 12 || +D < 1 || +D > 31) return null;
+    if (Y) return { t: conv(+Y < 100 ? 2000 + +Y : +Y, +Mo, +D), zone, assumed };
+    // no year given: pick the year that puts the date closest to "now" (a Jan 2 plan filed on Dec 30 is next year)
+    const y0 = now.getUTCFullYear(); let best = null;
+    for (const y of [y0 - 1, y0, y0 + 1]) { const t = conv(y, +Mo, +D); if (best == null || Math.abs(t - ref) < Math.abs(best - ref)) best = t; }
+    return { t: best, zone, assumed };
+  }
+  // time only: the first occurrence no more than 3 h in the past
+  for (let d = -2; d <= 2; d++) { const t = conv(now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate() + d); if (t >= ref - 3 * 36e5) return { t, zone, assumed }; }
+  return null;
+}
+function parseTime(s, ref = Date.now()) { const r = parseTimeEx(s, ref); return r ? r.t : null; } // ms or null
 function hav(a, b) { const R = 3440.065, r = Math.PI / 180, dLa = (b.lat - a.lat) * r, dLo = (b.lon - a.lon) * r;
   const x = Math.sin(dLa / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLo / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(x)); }
-async function parsePlan(text, now = Date.now()) {
+async function parsePlan(text, now = Date.now(), opts = {}) {
   text = String(text || '').replace(/\r/g, '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/=\n/g, '');
   const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
   const grab = re => { for (const l of lines) { const m = l.match(re); if (m) return m[1].trim(); } return null; };
-  let routeStr = grab(/^(?:route|rte|filed route|flight plan route)\s*[:\-]\s*(.+)$/i);
+  const grabTime = (re, ref) => { for (const l of lines) { const m = l.match(re), r = m && parseTimeEx(m[1], ref); if (r) return r; } return null; }; // first matching line that really holds a time
+  let routeStr = grab(/^(?:route|rte|filed route|flight plan route)\s*[:\-]\s*(.+)$/i); const explicitRoute = !!routeStr;
   let dep = grab(/^(?:dep(?:arture)?|from|origin)\s*(?:airport)?\s*[:\-]\s*([A-Z0-9]{3,4})\b/i);
   let dest = grab(/^(?:dest(?:ination)?|to|arr(?:ival)?)\s*(?:airport)?\s*[:\-]\s*([A-Z0-9]{3,4})\b/i);
   if (!routeStr) { const subj = grab(/^subject\s*:\s*(.+)$/i) || ''; const m = (subj + '\n' + text).match(/\b([A-Z][A-Z0-9]{2,3})\s+(?:to|-|–|>|→)\s+([A-Z][A-Z0-9]{2,3})\b/); if (m) { dep = dep || m[1]; dest = dest || m[2]; } }
   if (!routeStr) { // first line with >=2 upper-case tokens that look like airports
     for (const l of lines) { const toks = l.toUpperCase().match(/\b[A-Z][A-Z0-9]{2,4}\b/g) || []; if (toks.filter(t => /^K[A-Z]{3}$/.test(t)).length >= 2 && toks.length <= 25) { routeStr = l; break; } } }
-  let toks = (routeStr || '').toUpperCase().replace(/[^A-Z0-9 .\/]/g, ' ').split(/\s+/).filter(Boolean);
-  toks = toks.map(t => t.split('.')[0]).filter(t => !STOP.has(t) && !/^[VJTQ]\d+$/.test(t) && !/^\d+$/.test(t) && /^[A-Z0-9]{2,5}$/.test(t) && /[A-Z]/.test(t));
+  // Classify every filed token. Nothing is dropped silently any more: airways and anything we cannot plot are reported.
+  const toks = [], airways = [], unresolved = [], note = (list, t) => { if (!list.includes(t)) list.push(t); };
+  for (const t of (routeStr || '').toUpperCase().replace(/[^A-Z0-9 .\/]/g, ' ').split(/[\s.\/]+/).filter(Boolean)) {
+    if (STOP.has(t) || !/[A-Z]/.test(t)) continue;                                   // words, altitudes, times
+    if (/^[NKM]\d{3,4}[FASM]\d{3,4}$/.test(t)) continue;                             // ICAO speed/level group
+    if (/^[VJTQ]\d+$/.test(t)) { note(airways, t); continue; }                        // airway: not expanded into its fixes
+    if (/^[A-Z0-9]{2,5}$/.test(t)) { toks.push(t); continue; }
+    if (/^[A-Z]{3,6}\d[A-Z]?$/.test(t) || /^\d{2,4}[NS]\d{3,5}[EW]$/.test(t)) note(unresolved, t); // SID/STAR name or lat/long: not plotted
+  }
   if (dep && toks[0] !== dep.toUpperCase()) toks.unshift(dep.toUpperCase());
   if (dest && toks[toks.length - 1] !== dest.toUpperCase()) toks.push(dest.toUpperCase());
-  const pts = [];
-  for (let i = 0; i < toks.length; i++) { const p = await locate(toks[i], i === 0 || i === toks.length - 1); if (p && !(pts.length && pts[pts.length - 1].id === p.id)) pts.push(p); }
-  if (pts.length < 2 || pts[0].kind !== 'apt' || pts[pts.length - 1].kind !== 'apt') throw new Error('Could not find a departure and destination airport. Include a line like "Route: KPAH DCT KJVY".');
-  const etdS = grab(/\b(?:etd|departure time|dep(?:art(?:ure)?)?\s*time|depart(?:ing)?|proposed(?: departure)?(?: time)?|off ?blocks?)\s*[:\-]?\s*(.+)$/i);
-  const etaS = grab(/\b(?:eta|arrival time|arrive|arrival|on ?blocks?)\s*[:\-]?\s*(.+)$/i);
+  const pts = []; let lookupFailed = false;
+  for (let i = 0; i < toks.length; i++) { const end = i === 0 || i === toks.length - 1; let p = null;
+    try { p = await locate(toks[i], end); } catch { lookupFailed = true; }
+    if (p) { if (!(pts.length && pts[pts.length - 1].id === p.id)) pts.push(p); }
+    else if (!end && (explicitRoute || /^(?:[A-Z]{3}|[A-Z]{5})$/.test(toks[i]) || /\d/.test(toks[i]))) note(unresolved, toks[i]); }
+  if (pts.length < 2 || pts[0].kind !== 'apt' || pts[pts.length - 1].kind !== 'apt') throw new Error(lookupFailed ? 'Airport lookup failed (aviationweather.gov did not answer). Try again in a minute.' : 'Could not find a departure and destination airport. Include a line like "Route: KPAH DCT KJVY".');
+  const etdR = grabTime(/\b(?:etd|departure time|dep(?:art(?:ure)?)?\s*time|depart(?:ing)?|proposed(?: departure)?(?: time)?|off ?blocks?)\s*[:\-]?\s*(.+)$/i, now);
+  const etd = etdR ? etdR.t : now;
+  const etaR = grabTime(/\b(?:eta|arrival time|arrive|arrival|on ?blocks?)\s*[:\-]?\s*(.+)$/i, etd);
   const eteS = grab(/\b(?:ete|time enroute|time en route|en ?route time|flight time)\s*[:\-]?\s*(\d{1,2}[:h ]\s*\d{2}|\d+\s*min)/i);
-  const tasS = grab(/\b(?:tas|true airspeed|cruise speed|speed)\s*[:\-]?\s*(\d{2,3})/i);
+  const tasS = grab(/\b(?:tas|true airspeed|cruise speed|speed)\s*[:\-]?\s*(\d{2,3})\b/i);
   const dist = pts.slice(1).reduce((s, p, i) => s + hav(pts[i], p), 0);
-  let etd = parseTime(etdS, now) || now;
   let ete = null; if (eteS) { const m = eteS.match(/(\d+)\s*min/i); ete = m ? +m[1] * 6e4 : (() => { const [a, b] = eteS.split(/[:h ]\s*/); return (+a * 60 + +b) * 6e4; })(); }
-  let eta = parseTime(etaS, etd); if (eta && eta < etd) eta += 864e5;
-  const tas = +tasS || 120;
-  if (!eta) eta = etd + (ete || dist / tas * 36e5);
-  return { dep: pts[0], dest: pts[pts.length - 1], route: pts, routeText: toks.join(' '), distNm: Math.round(dist), etd, eta, expires: eta + 45 * 6e4, received: now };
+  const tasFiled = +tasS >= 60 ? +tasS : 0, tas = tasFiled || (+opts.tas >= 60 && +opts.tas <= 700 ? +opts.tas : DEFAULT_TAS);
+  let eta = etaR ? etaR.t : null, etaSource = 'filed'; if (eta && eta < etd) eta += 864e5;
+  if (!eta) { if (ete) { eta = etd + ete; etaSource = 'ete'; } else { eta = etd + dist / tas * 36e5; etaSource = tasFiled ? 'tas' : 'default-tas'; } }
+  const simplified = airways.length > 0 || unresolved.length > 0, tzAssumed = !!((etdR && etdR.assumed) || (etaR && etaR.assumed));
+  const warnings = [];
+  if (!etdR) warnings.push('No departure time found: ETD assumed to be when the plan was received.');
+  if (tzAssumed) warnings.push(`No time zone given: times read as ${PLAN_TZ} local time.`);
+  if (etaSource !== 'filed') warnings.push('ETA is an estimate ' + (etaSource === 'ete' ? 'from the filed time en route.' : `at ${tas} kt ${tasFiled ? 'filed TAS' : 'default TAS'}, no wind.`));
+  if (unresolved.length) warnings.push(`Not plotted (could not be located${lookupFailed ? ' / lookup failed' : ''}): ${unresolved.join(' ')}.`);
+  if (airways.length) warnings.push(`Airways drawn as straight lines between plotted fixes: ${airways.join(' ')}.`);
+  if (simplified) warnings.push('Distance is along the plotted line and may be shorter than the filed route.');
+  const gs = dist / Math.max(1, eta - etd) * 36e5; if (etaSource === 'filed' && dist > 50 && (gs > 650 || gs < 60)) warnings.push(`Filed times imply ${Math.round(gs)} kt over the ground: check the times and their zone.`);
+  return { dep: pts[0], dest: pts[pts.length - 1], route: pts,
+    routeText: pts.map(p => p.id).join(' '),                                   // what is drawn
+    filedRoute: explicitRoute ? routeStr.replace(/\s+/g, ' ').slice(0, 400) : null, // what was filed, verbatim
+    airways, unresolved, simplified, distNm: Math.round(dist), distApprox: simplified,
+    etd, etdAssumed: !etdR, eta, etaSource, etaEstimated: etaSource !== 'filed', tas, tasSource: tasFiled ? 'filed' : 'default',
+    tz: (etdR || etaR || {}).zone || null, tzAssumed, warnings, expires: eta + 45 * 6e4, received: now };
 }
 
 // ---------- Airport Spotlight: decoded METAR + TAF (aviationweather.gov), FAA d-TPP airport diagram, USGS aerial ----------
@@ -296,14 +345,15 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/clouds') { // GOES-East ABI band 13 (10.3 um IR) CONUS from IEM, EPSG:4326, cached 5 min
       let img; try { img = await cachedMeta('clouds', 300e3, tracked('clouds', () => fx('https://mesonet.agron.iastate.edu/cgi-bin/wms/goes_east.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&LAYERS=conus_ch13&STYLES=&SRS=EPSG:4326&BBOX=-135,18,-58,55&WIDTH=2310&HEIGHT=1110&FORMAT=image/png&TRANSPARENT=true', { timeout: 25000 }, async r => { if (!r.ok) throw new Error('iem ' + r.status); return { b: await asBuf(r) }; })), MAX_STALE.clouds); } catch (e) { return json(res, 503, outage('Clouds', feeds.clouds, e)); }
       res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Time': iso(img.t), 'X-Age': String(sec(Date.now() - img.t)), 'X-Stale': img.stale ? '1' : '0' }); return res.end(img.v.b); }
-    if (p === '/api/version') return json(res, 200, { version: VERSION, boot: BOOT });
+    if (p === '/api/version') return json(res, 200, { version: VERSION, boot: BOOT, home: HOME, defaultTas: DEFAULT_TAS, planTz: PLAN_TZ });
     if (p === '/api/plan' && req.method === 'DELETE') { const no = denied(req, u, 'write'); if (no) return json(res, no[0], { error: no[1] }); plan = null; try { fs.unlinkSync(PLAN_FILE); } catch {} return json(res, 200, { ok: true }); }
     if ((p === '/api/plan' || p === '/api/inbound') && req.method === 'POST') {
       if (!KEY) return json(res, 403, { error: denied(req, u, 'write')[1] }); // refuse before reading the body
       const raw = await body(req); const no = denied(req, u, 'write', raw); if (no) return json(res, no[0], { error: no[1] });
       const text = extractText(raw, req.headers['content-type'] || '');
-      if (u.searchParams.get('dry')) return json(res, 200, { plan: await parsePlan(text) });
-      try { const pl = await parsePlan(text); pl.source = p === '/api/inbound' ? 'email' : 'paste'; savePlan(pl); return json(res, 200, { ok: true, plan: pl }); }
+      const po = { tas: u.searchParams.get('tas') };
+      if (u.searchParams.get('dry')) return json(res, 200, { plan: await parsePlan(text, Date.now(), po) });
+      try { const pl = await parsePlan(text, Date.now(), po); pl.source = p === '/api/inbound' ? 'email' : 'paste'; savePlan(pl); return json(res, 200, { ok: true, plan: pl }); }
       catch (e) { return json(res, p === '/api/inbound' ? 200 : 422, { ok: false, error: e.message }); }
     }
     let f = p === '/' ? '/index.html' : p === '/plan' ? '/plan.html' : p;
