@@ -1,7 +1,9 @@
 // SkyDeck Orbit — 3D satellite-view globe. Zero dependencies (Node >= 18).
-const http = require('http'), fs = require('fs'), path = require('path'), zlib = require('zlib');
+const http = require('http'), fs = require('fs'), path = require('path'), zlib = require('zlib'), crypto = require('crypto');
 const PORT = +process.env.PORT || 8080, HOST = process.env.HOST || '127.0.0.1';
-const KEY = process.env.INBOUND_KEY || '';
+const KEY = process.env.INBOUND_KEY || '';          // write secret: POST/DELETE /api/plan, POST /api/inbound (also allowed to read)
+const DKEY = process.env.DISPLAY_KEY || '';         // read-only secret the hangar display presents to GET /api/plan
+const UPKEY = process.env.PLAN_UPSTREAM_KEY || KEY; // sent (server to server) when pulling plans from PLAN_UPSTREAM
 const PUB = path.join(__dirname, 'public');
 const PLAN_FILE = path.join(process.env.TMPDIR || '/tmp', 'skydeck-livemap-plan.json');
 const UA = { 'User-Agent': 'SkyDeckLiveMapOrbit/1.0 (personal wx wall map)' };
@@ -193,7 +195,9 @@ async function spot(id) {
 const BOOT = Date.now().toString(36), VERSION = process.env.RENDER_GIT_COMMIT || BOOT;
 let plan = null; try { plan = JSON.parse(fs.readFileSync(PLAN_FILE, 'utf8')); } catch {}
 function currentPlan() { if (plan && Date.now() > plan.expires) { plan = null; try { fs.unlinkSync(PLAN_FILE); } catch {} } return plan; }
-function savePlan(p) { plan = p; fs.writeFileSync(PLAN_FILE, JSON.stringify(p)); }
+function savePlan(p) { plan = p; try { fs.writeFileSync(PLAN_FILE, JSON.stringify(p), { mode: 0o600 }); } catch (e) { console.warn('[plan] could not persist to disk:', e.message); } }
+// Only send the upstream secret over TLS (or to localhost during development).
+const upAuth = () => (UPKEY && /^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)[:/])/.test(UP) ? { Authorization: 'Bearer ' + UPKEY } : {});
 // IEM publishes the valid time of the current n0q composite next to the image. If that lookup fails we fall back to our fetch time.
 async function radarProductTime() {
   try { return await fx('https://mesonet.agron.iastate.edu/data/gis/images/4326/USCOMP/n0q_0.json', { timeout: 6000, retries: 0 }, async r => { if (!r.ok) return 0; const j = await r.json(); const t = Date.parse(j?.meta?.valid || j?.valid || ''); return isFinite(t) && t <= Date.now() + 10 * MIN ? t : 0; }); }
@@ -212,9 +216,38 @@ function feedHealth() {
   }
   return { ok, t: now, version: VERSION, uptimeSec: sec(process.uptime() * 1000), cache: { entries: cache.size, bytes: cacheBytes }, feeds: out };
 }
+// ---------- plan auth ----------
+// Secrets are compared in constant time and never logged. Preferred transport is "Authorization: Bearer <key>".
+// "?key=" still works for existing mail hooks but is DEPRECATED: query strings end up in logs, history and Referer.
+const same = (a, b) => { if (!a || !b) return false; const h = x => crypto.createHash('sha256').update(String(x)).digest(); return crypto.timingSafeEqual(h(a), h(b)); };
+let warnedQueryKey = false;
+function presented(req, u) {
+  const m = (req.headers.authorization || '').match(/^Bearer\s+(\S+)\s*$/i); if (m) return m[1];
+  if (req.headers['x-plan-key']) return String(req.headers['x-plan-key']);
+  const q = u.searchParams.get('key');
+  if (q && !warnedQueryKey) { warnedQueryKey = true; console.warn('[auth] a client sent the plan key as ?key= (deprecated); switch it to an Authorization: Bearer header'); }
+  return q || '';
+}
+// Optional signed webhook for inbound mail: X-Signature (or X-Hub-Signature-256): sha256=<hex HMAC-SHA256 of the raw body, keyed with INBOUND_KEY>
+function signedOk(req, raw) { const sig = String(req.headers['x-signature'] || req.headers['x-hub-signature-256'] || '').replace(/^sha256=/i, '').trim().toLowerCase(); return !!(KEY && sig && raw != null && same(sig, crypto.createHmac('sha256', KEY).update(raw).digest('hex'))); }
+const badAuth = new Map(); // ip -> { n, t }: slows down key guessing
+const ipOf = req => String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+function throttled(req) { const b = badAuth.get(ipOf(req)); return !!(b && b.n >= 20 && Date.now() - b.t < 10 * MIN); }
+function noteBad(req) { const ip = ipOf(req), b = badAuth.get(ip); if (badAuth.size > 2000) badAuth.clear(); if (b && Date.now() - b.t < 10 * MIN) b.n++; else badAuth.set(ip, { n: 1, t: Date.now() }); }
+// Returns null when allowed, else [status, message]. mode 'write' needs INBOUND_KEY (or a valid signature); 'read' accepts DISPLAY_KEY or INBOUND_KEY.
+function denied(req, u, mode, raw) {
+  if (mode === 'write' && !KEY) return [403, 'Flight-plan writes are disabled: INBOUND_KEY is not set on this server.'];
+  if (mode === 'read' && !KEY && !DKEY) return [403, 'Flight plans are locked: set DISPLAY_KEY (and INBOUND_KEY) on this server.'];
+  if (throttled(req)) return [429, 'Too many bad keys; try again in a few minutes.'];
+  const k = presented(req, u);
+  if (same(k, KEY) || (mode === 'read' && same(k, DKEY)) || (mode === 'write' && signedOk(req, raw))) return null;
+  if (k || req.headers['x-signature'] || req.headers['x-hub-signature-256']) { noteBad(req); return [403, 'bad key']; }
+  return [401, 'key required'];
+}
 // ---------- HTTP ----------
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.geojson': 'application/json', '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
-const json = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
+const SEC = { 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
+const json = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...SEC }); res.end(JSON.stringify(o)); };
 const body = req => new Promise((ok, no) => { let b = []; let n = 0; req.on('error', no); req.on('data', d => { n += d.length; if (n > 2e6) { no(new Error('too big')); req.destroy(); } else b.push(d); }); req.on('end', () => ok(Buffer.concat(b).toString())); });
 function extractText(raw, ct) { // JSON / form / plain / raw MIME
   if (/json/.test(ct)) { try { const j = JSON.parse(raw); return [j.subject, j.plain, j.text, j.body, j.html, j.route, j.TextBody, j.Subject, j.HtmlBody, j.headers?.subject, j.envelope && '', j.raw].filter(Boolean).join('\n'); } catch {} }
@@ -255,17 +288,20 @@ const server = http.createServer(async (req, res) => {
       const url = `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export?bbox=${lo - dx},${la - sp},${lo + dx},${la + sp}&bboxSR=4326&imageSR=3857&size=1600,1200&format=jpg&f=image`;
       const b = await cached(url, 864e5, () => fx(url, { timeout: 30000 }, async r => { if (!r.ok || !/image/.test(r.headers.get('content-type') || '')) throw new Error('usgs ' + r.status); return asBuf(r); }));
       res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' }); return res.end(b); }
-    if (p === '/api/plan' && req.method === 'GET') { let pl = currentPlan(), boot = BOOT;
-      if (UP) try { const j = await cached('up', 30e3, tracked('plan_upstream', () => fx(UP + '/api/plan', { timeout: 8000 }, async r => { if (!r.ok) throw new Error('upstream ' + r.status); return r.json(); })), MAX_STALE.upstream); if (j.plan && !(j.plan.expires < Date.now()) && (!pl || (j.plan.received || 0) >= (pl.received || 0))) { pl = j.plan; boot = 'up-' + j.boot; } } catch {}
+    if (p === '/api/plan' && req.method === 'GET') { // LADD: route, times and airports are only returned to a caller holding DISPLAY_KEY or INBOUND_KEY
+      const no = denied(req, u, 'read'); if (no) return json(res, no[0], { plan: null, locked: true, error: no[1], boot: BOOT, version: VERSION });
+      let pl = currentPlan(), boot = BOOT;
+      if (UP) try { const j = await cached('up', 30e3, tracked('plan_upstream', () => fx(UP + '/api/plan', { timeout: 8000, headers: upAuth() }, async r => { if (!r.ok) throw new Error('upstream ' + r.status); return r.json(); })), MAX_STALE.upstream); if (j.plan && !(j.plan.expires < Date.now()) && (!pl || (j.plan.received || 0) >= (pl.received || 0))) { pl = j.plan; boot = 'up-' + j.boot; } } catch {}
       return json(res, 200, { plan: pl, boot, version: VERSION }); }
     if (p === '/api/clouds') { // GOES-East ABI band 13 (10.3 um IR) CONUS from IEM, EPSG:4326, cached 5 min
       let img; try { img = await cachedMeta('clouds', 300e3, tracked('clouds', () => fx('https://mesonet.agron.iastate.edu/cgi-bin/wms/goes_east.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&LAYERS=conus_ch13&STYLES=&SRS=EPSG:4326&BBOX=-135,18,-58,55&WIDTH=2310&HEIGHT=1110&FORMAT=image/png&TRANSPARENT=true', { timeout: 25000 }, async r => { if (!r.ok) throw new Error('iem ' + r.status); return { b: await asBuf(r) }; })), MAX_STALE.clouds); } catch (e) { return json(res, 503, outage('Clouds', feeds.clouds, e)); }
       res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Time': iso(img.t), 'X-Age': String(sec(Date.now() - img.t)), 'X-Stale': img.stale ? '1' : '0' }); return res.end(img.v.b); }
     if (p === '/api/version') return json(res, 200, { version: VERSION, boot: BOOT });
-    if (p === '/api/plan' && req.method === 'DELETE') { if (KEY && u.searchParams.get('key') !== KEY) return json(res, 403, { error: 'bad key' }); plan = null; try { fs.unlinkSync(PLAN_FILE); } catch {} return json(res, 200, { ok: true }); }
+    if (p === '/api/plan' && req.method === 'DELETE') { const no = denied(req, u, 'write'); if (no) return json(res, no[0], { error: no[1] }); plan = null; try { fs.unlinkSync(PLAN_FILE); } catch {} return json(res, 200, { ok: true }); }
     if ((p === '/api/plan' || p === '/api/inbound') && req.method === 'POST') {
-      if (KEY && u.searchParams.get('key') !== KEY) return json(res, 403, { error: 'bad key' });
-      const raw = await body(req); const text = extractText(raw, req.headers['content-type'] || '');
+      if (!KEY) return json(res, 403, { error: denied(req, u, 'write')[1] }); // refuse before reading the body
+      const raw = await body(req); const no = denied(req, u, 'write', raw); if (no) return json(res, no[0], { error: no[1] });
+      const text = extractText(raw, req.headers['content-type'] || '');
       if (u.searchParams.get('dry')) return json(res, 200, { plan: await parsePlan(text) });
       try { const pl = await parsePlan(text); pl.source = p === '/api/inbound' ? 'email' : 'paste'; savePlan(pl); return json(res, 200, { ok: true, plan: pl }); }
       catch (e) { return json(res, p === '/api/inbound' ? 200 : 422, { ok: false, error: e.message }); }
@@ -273,11 +309,13 @@ const server = http.createServer(async (req, res) => {
     let f = p === '/' ? '/index.html' : p === '/plan' ? '/plan.html' : p;
     f = path.normalize(path.join(PUB, f)); if (!f.startsWith(PUB + path.sep)) return json(res, 403, {});
     fs.readFile(f, (e, d) => { if (e) return json(res, 404, { error: 'not found' });
-      res.writeHead(200, { 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream', 'Cache-Control': /\.(jpg|webp|png|geojson)$/.test(f) ? 'public, max-age=86400' : 'no-cache' }); res.end(d); });
+      res.writeHead(200, { ...SEC, 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream', 'Cache-Control': /\.(jpg|webp|png|geojson)$/.test(f) ? 'public, max-age=86400' : 'no-cache' }); res.end(d); });
   } catch (e) { if (!res.headersSent) json(res, 502, { error: e.message }); else res.end(); }
 });
 if (require.main === module) {
   setTimeout(() => dtppIndex().catch(() => {}), 2000); // warm FAA d-TPP index so the first spotlight is instant
   server.listen(PORT, HOST, () => console.log(`SkyDeck Orbit → http://${HOST}:${PORT}`));
+  if (!KEY) console.warn('[auth] INBOUND_KEY is not set: flight-plan writes are refused.');
+  if (!KEY && !DKEY) console.warn('[auth] no DISPLAY_KEY/INBOUND_KEY: GET /api/plan is locked, so the display will show no plan.');
 }
 module.exports = { parsePlan, parseTime, server, cachedMeta, feedHealth };

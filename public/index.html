@@ -1,5 +1,5 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SkyDeck Orbit</title>
+<meta name="referrer" content="no-referrer"><title>SkyDeck Orbit</title>
 <link rel="icon" href="data:,"><script>window.onerror=(m)=>{const d=document.getElementById("err");if(d){d.style.display="block";d.textContent="SkyDeck Orbit could not start: "+m+" — this view needs a browser with WebGL (Chrome/Edge/Safari). The 2D map is at skydeck-livemap.onrender.com"}};window.CESIUM_BASE_URL='https://cdn.jsdelivr.net/npm/cesium@1.122.0/Build/Cesium/'</script>
 <script src="https://cdn.jsdelivr.net/npm/cesium@1.122.0/Build/Cesium/Cesium.js"></script>
 <link href="https://cdn.jsdelivr.net/npm/cesium@1.122.0/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
@@ -57,6 +57,9 @@ html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:"Helv
 <script>
 const Q=new URLSearchParams(location.search),TOFF=Q.get('time')?Date.parse(Q.get('time'))-Date.now():0,NOW=()=>Date.now()+TOFF,$=id=>document.getElementById(id),C=Cesium;
 const COL={VFR:'#19e35a',MVFR:'#2f7bff',IFR:'#ff2a3a',LIFR:'#ff3cf0'};
+// Display key for flight plans. Open the kiosk once as  /...#dk=<DISPLAY_KEY>  : a URL fragment is never sent to the server,
+// logged, or leaked in Referer. It is remembered on this device and removed from the address bar. "#dk=off" forgets it.
+let DK='';try{const h=new URLSearchParams(location.hash.slice(1)),k=h.get('dk');if(k){if(k==='off'){localStorage.removeItem('dk');localStorage.removeItem('lmPlan')}else localStorage.dk=k;history.replaceState(null,'',location.pathname+location.search)}DK=localStorage.dk||''}catch{}
 let stations=[],planData=null,radarOn=Q.get('radar')==='1'||localStorage.radar==='1',userT=0,mode='orbit';
 const viewer=new C.Viewer('cz',{baseLayer:false,baseLayerPicker:false,geocoder:false,homeButton:false,sceneModePicker:false,navigationHelpButton:false,animation:false,timeline:false,fullscreenButton:false,infoBox:false,selectionIndicator:false,msaaSamples:4,useBrowserRecommendedResolution:false,contextOptions:{webgl:{alpha:false}}});
 const S=viewer.scene,G=S.globe,L=viewer.imageryLayers;
@@ -127,11 +130,12 @@ const fmt=(d,z)=>new Date(d).toLocaleTimeString('en-US',{hour:'numeric',minute:'
 const fmtD=d=>new Date(d).toLocaleString('en-US',{weekday:'short',hour:'numeric',minute:'2-digit',timeZone:'America/Chicago',timeZoneName:'short'});
 
 let VER=null;function prefetch(){if(planData)for(const a of[planData.dep.id,planData.dest.id])spotData(a).catch(()=>{})}
-async function loadPlan(){try{const j=await(await fetch('/api/plan',{cache:'no-store'})).json();
+let planLocked=false;async function loadPlan(){try{const r=await fetch('/api/plan',{cache:'no-store',headers:DK?{Authorization:'Bearer '+DK}:{}}),j=await r.json();
+ planLocked=!!j.locked;if(j.locked)try{localStorage.removeItem('lmPlan')}catch{} // no valid key: show nothing, keep nothing
  if(VER&&j.version&&j.version!==VER){location.reload();return}VER=VER||j.version;
  let c=null;try{c=JSON.parse(localStorage.lmPlan||'null')}catch{}const prev=planData&&planData.received;
  if(j.plan){planData=j.plan;localStorage.lmPlan=JSON.stringify({plan:j.plan,boot:j.boot})}
- else if(c&&c.boot!==j.boot&&c.plan.expires>Date.now())planData=c.plan;
+ else if(!j.locked&&c&&c.boot!==j.boot&&c.plan.expires>Date.now())planData=c.plan;
  else{planData=null;if(c&&c.boot===j.boot)localStorage.removeItem('lmPlan')}
  if((planData&&planData.received)!==prev){drawRoute();prefetch()}}catch{}const el=$('plan');
  if(planData){el.style.display='block';$('pRoute').textContent=planData.dep.id+' → '+planData.dest.id;$('pDep').textContent=fmtD(planData.etd);$('pEta').textContent=fmtD(planData.eta);
