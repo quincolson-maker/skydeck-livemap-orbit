@@ -11,5 +11,13 @@ services:
         value: 0.0.0.0
       - key: PLAN_UPSTREAM
         value: https://skydeck-livemap.onrender.com
-      - key: INBOUND_KEY
+      - key: HOME_AIRPORT
+        value: KPAH
+      - key: DEFAULT_TAS
+        value: "400"
+      - key: INBOUND_KEY # write secret; set in the Render dashboard
+        sync: false
+      - key: DISPLAY_KEY # read-only secret for the hangar display; set in the Render dashboard
+        sync: false
+      - key: PLAN_UPSTREAM_KEY # optional; defaults to INBOUND_KEY
         sync: false
