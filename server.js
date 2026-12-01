@@ -6,40 +6,100 @@ const PUB = path.join(__dirname, 'public');
 const PLAN_FILE = path.join(process.env.TMPDIR || '/tmp', 'skydeck-livemap-plan.json');
 const UA = { 'User-Agent': 'SkyDeckLiveMapOrbit/1.0 (personal wx wall map)' };
 const UP = process.env.PLAN_UPSTREAM || ''; // share flight plans with the main Live Map (its email inbound)
-const cache = new Map();
-async function cached(key, ttl, fn) {
-  const c = cache.get(key); if (c && Date.now() - c.t < ttl) return c.v;
-  try { const v = await fn(); cache.set(key, { t: Date.now(), v }); return v; }
-  catch (e) { if (c) return c.v; throw e; }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const MIN = 6e4, iso = t => (t ? new Date(t).toISOString() : null), sec = ms => Math.max(0, Math.round(ms / 1000));
+// How old fallback data may get before we stop serving it and report an outage instead.
+const MAX_STALE = { metars: 60 * MIN, radar: 30 * MIN, clouds: 30 * MIN, spotWx: 60 * MIN, upstream: 10 * MIN };
+// When /health/feeds (and the display) call a feed stale.
+const STALE_AFTER = { metars: 15 * MIN, radar: 10 * MIN, clouds: 20 * MIN, plan_upstream: 5 * MIN };
+
+// ---------- outbound fetch: explicit timeout + one controlled retry ----------
+// read(response) runs inside the retry loop so a stalled body is covered by the same timeout.
+async function fx(url, opts, read) {
+  const { timeout = 12000, retries = 1, headers } = opts || {};
+  const where = (() => { try { const u = new URL(url); return u.host + u.pathname; } catch { return 'url'; } })();
+  let last;
+  for (let i = 0; i <= retries; i++) {
+    try {
+      const r = await fetch(url, { headers: { ...UA, ...headers }, signal: AbortSignal.timeout(timeout) });
+      if (r.status >= 500) { try { await r.body?.cancel(); } catch {} throw new Error('HTTP ' + r.status); }
+      return await read(r);
+    } catch (e) { last = e && (e.name === 'TimeoutError' || e.name === 'AbortError') ? new Error(`timeout after ${timeout / 1000}s`) : e; }
+    if (i < retries) { console.warn(`[fetch] ${where}: ${last.message}; retrying`); await sleep(600); }
+  }
+  console.warn(`[fetch] ${where}: ${last.message}; giving up`);
+  throw new Error(`${where}: ${last.message}`);
 }
+const asBuf = async r => Buffer.from(await r.arrayBuffer());
+
+// ---------- feed health (reported by /health/feeds) ----------
+const feeds = {};
+for (const n of ['metars', 'radar', 'clouds', 'plan_upstream']) feeds[n] = { lastOk: 0, lastErrAt: 0, err: null };
+const tracked = (name, fn) => async () => {
+  try { const v = await fn(); feeds[name].lastOk = Date.now(); feeds[name].err = null; return v; }
+  catch (e) { feeds[name].lastErrAt = Date.now(); feeds[name].err = e.message; throw e; }
+};
+
+// ---------- bounded LRU cache with in-flight de-dupe and a capped fallback age ----------
+const cache = new Map(), inflight = new Map(), fails = new Map();
+const CACHE_MAX = 300, CACHE_MAX_BYTES = 48 * 1048576, FAIL_BACKOFF = 20e3, PIN = new Set(['metars', 'dtpp', 'clouds']);
+let cacheBytes = 0;
+const sizeOf = v => (Buffer.isBuffer(v) ? v.length : v && Buffer.isBuffer(v.b) ? v.b.length : typeof v === 'string' ? v.length : 2048);
+function cacheDel(key) { const e = cache.get(key); if (e) { cacheBytes -= e.n; cache.delete(key); } }
+function cachePut(key, v) {
+  cacheDel(key); const e = { t: Date.now(), v, n: sizeOf(v) }; cache.set(key, e); cacheBytes += e.n;
+  for (const k of cache.keys()) { if (cache.size <= CACHE_MAX && cacheBytes <= CACHE_MAX_BYTES) break; if (k !== key && !PIN.has(k)) cacheDel(k); }
+}
+// Resolves { v, t (time of the last SUCCESSFUL fetch), stale (true = fallback after a failed refresh), err }.
+// Fallback older than maxStale is never served: the entry is dropped and the error is thrown with e.outage = true.
+async function cachedMeta(key, ttl, fn, maxStale = Infinity) {
+  const c = cache.get(key);
+  if (c && Date.now() - c.t < ttl) { cache.delete(key); cache.set(key, c); return { v: c.v, t: c.t, stale: false }; }
+  let err = null; const f = fails.get(key);
+  if (f && Date.now() - f.t < FAIL_BACKOFF) err = f.e; // upstream just failed: don't hammer it on every request
+  else {
+    let p = inflight.get(key);
+    if (!p) { p = (async () => { const v = await fn(); cachePut(key, v); fails.delete(key); return v; })().finally(() => inflight.delete(key)); inflight.set(key, p); }
+    try { const v = await p; return { v, t: (cache.get(key) || { t: Date.now() }).t, stale: false }; }
+    catch (e) { err = e; if (fails.size > 500) fails.clear(); fails.set(key, { t: Date.now(), e }); }
+  }
+  const c2 = cache.get(key);
+  if (c2 && Date.now() - c2.t < maxStale) return { v: c2.v, t: c2.t, stale: true, err: err.message };
+  if (c2) cacheDel(key);
+  const out = new Error(err.message); out.outage = true; out.lastOk = c2 ? c2.t : 0; throw out;
+}
+const cached = async (key, ttl, fn, maxStale) => (await cachedMeta(key, ttl, fn, maxStale)).v;
 // ---------- METARs (bulk cache CSV, every station in one request) ----------
 function csvRow(line) { const out = []; let cur = '', q = false;
   for (let i = 0; i < line.length; i++) { const ch = line[i];
     if (q) { if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch; }
     else if (ch === '"') q = true; else if (ch === ',') { out.push(cur); cur = ''; } else cur += ch; }
   out.push(cur); return out; }
-async function metars() {
-  return cached('metars', 240e3, async () => {
-    const r = await fetch('https://aviationweather.gov/data/cache/metars.cache.csv.gz', { headers: UA });
+async function metars() { // resolves { v: { count, stations, medObs }, t, stale }
+  return cachedMeta('metars', 240e3, tracked('metars', () => fx('https://aviationweather.gov/data/cache/metars.cache.csv.gz', { timeout: 20000 }, async r => {
     if (!r.ok) throw new Error('awc ' + r.status);
-    const txt = zlib.gunzipSync(Buffer.from(await r.arrayBuffer())).toString();
-    const lines = txt.split('\n'); let hi = lines.findIndex(l => l.startsWith('raw_text'));
+    const txt = zlib.gunzipSync(await asBuf(r)).toString();
+    const lines = txt.split('\n'), hi = lines.findIndex(l => l.startsWith('raw_text'));
+    if (hi < 0) throw new Error('awc: unexpected METAR file format');
     const H = csvRow(lines[hi]), ix = n => H.indexOf(n);
     const I = { raw: ix('raw_text'), id: ix('station_id'), t: ix('observation_time'), la: ix('latitude'), lo: ix('longitude'), cat: ix('flight_category'), auto: ix('auto') };
-    const st = [];
+    const st = [], obs = [];
     for (const l of lines.slice(hi + 1)) { if (!l) continue; const c = csvRow(l);
       const la = +c[I.la], lo = +c[I.lo];
       if (!(la > 23 && la < 51 && lo > -127 && lo < -65)) continue;
+      const ts = Date.parse(c[I.t]); if (isFinite(ts)) obs.push(ts);
       st.push({ id: c[I.id], la, lo, c: c[I.cat] || '', t: c[I.t], m: c[I.auto] ? 0 : 1, raw: c[I.raw] }); }
-    return { updated: new Date().toISOString(), count: st.length, stations: st };
-  });
+    if (st.length < 200) throw new Error(`awc: only ${st.length} CONUS stations in METAR file`); // truncated file is not a success
+    obs.sort((a, b) => a - b);
+    return { count: st.length, stations: st, medObs: obs.length ? obs[obs.length >> 1] : 0 };
+  })), MAX_STALE.metars);
 }
 // ---------- Location lookup (AWC airport / navaid / fix) ----------
 async function awc(kind, id) {
-  return cached(kind + id, 864e5, async () => {
-    const r = await fetch(`https://aviationweather.gov/api/data/${kind}?ids=${encodeURIComponent(id)}&format=json`, { headers: UA });
-    if (!r.ok) return null; const t = await r.text(); if (!t.trim()) return null;
-    const j = JSON.parse(t); return Array.isArray(j) && j[0] ? { id, name: (j[0].name || '').trim(), lat: +j[0].lat, lon: +j[0].lon } : null; });
+  return cached(kind + id, 864e5, () => fx(`https://aviationweather.gov/api/data/${kind}?ids=${encodeURIComponent(id)}&format=json`, {}, async r => {
+    if (!r.ok) { if (r.status === 400 || r.status === 404) return null; throw new Error('awc ' + r.status); } // 5xx/429 must not be cached as "no such fix"
+    const t = await r.text(); if (!t.trim()) return null;
+    const j = JSON.parse(t); return Array.isArray(j) && j[0] ? { id, name: (j[0].name || '').trim(), lat: +j[0].lat, lon: +j[0].lon } : null; }));
 }
 async function locate(tok, airportOnly) {
   if (/^[A-Z]{4}$/.test(tok) || /^[A-Z0-9]{3,4}$/.test(tok) && /\d/.test(tok)) { const a = await awc('airport', tok); if (a) return { ...a, kind: 'apt' }; }
@@ -105,36 +165,57 @@ async function parsePlan(text, now = Date.now()) {
 }
 
 // ---------- Airport Spotlight: decoded METAR + TAF (aviationweather.gov), FAA d-TPP airport diagram, USGS aerial ----------
-async function getJ(url, ttl) { return cached(url, ttl, async () => { const r = await fetch(url, { headers: UA }); if (!r.ok) throw new Error(r.status + ' ' + url); const t = await r.text(); return t.trim() ? JSON.parse(t) : []; }); }
+async function getJ(url, ttl, maxStale) { return cached(url, ttl, () => fx(url, {}, async r => { if (!r.ok) throw new Error('HTTP ' + r.status); const t = await r.text(); return t.trim() ? JSON.parse(t) : []; }), maxStale); }
 async function dtppIndex() { // icao -> APD pdf, from the current FAA d-TPP metafile (cached 12 h)
   return cached('dtpp', 432e5, async () => {
-    const info = await (await fetch('https://external-api.faa.gov/apra/dtpp/info?edition=current', { headers: { ...UA, Accept: 'application/json' } })).json();
+    const info = await fx('https://external-api.faa.gov/apra/dtpp/info?edition=current', { headers: { Accept: 'application/json' } }, async r => { if (!r.ok) throw new Error('faa ' + r.status); return r.json(); });
     const e = info.edition[0], cycle = e.editionDate.slice(-2) + String(e.editionNumber).padStart(2, '0');
-    const xml = await (await fetch(`https://aeronav.faa.gov/d-tpp/${cycle}/xml_data/d-tpp_Metafile.xml`, { headers: UA })).text();
+    const xml = await fx(`https://aeronav.faa.gov/d-tpp/${cycle}/xml_data/d-tpp_Metafile.xml`, { timeout: 45000 }, async r => { if (!r.ok) throw new Error('dtpp ' + r.status); return r.text(); });
     const idx = {}; const re = /<airport_name [^>]*icao_ident="([A-Z0-9]*)"[^>]*>([\s\S]*?)<\/airport_name>/g; let m;
     while ((m = re.exec(xml))) { const a = m[2].match(/<chart_code>APD<\/chart_code>\s*<chart_name>[^<]*<\/chart_name>[\s\S]*?<pdf_name>([^<]+)<\/pdf_name>/); if (m[1] && a) idx[m[1]] = a[1]; }
     return { cycle, from: e.editionDate, idx };
   });
 }
 async function spot(id) {
-  const [met, apt] = await Promise.all([getJ(`https://aviationweather.gov/api/data/metar?ids=${id}&format=json`, 120e3), getJ(`https://aviationweather.gov/api/data/airport?ids=${id}&format=json`, 864e5)]);
-  const a = apt[0] || {}, m = met[0] || null, lat = +(a.lat ?? m?.lat), lon = +(a.lon ?? m?.lon);
-  let taf = (await getJ(`https://aviationweather.gov/api/data/taf?ids=${id}&format=json`, 300e3))[0] || null, tafNear = false;
-  if (!taf && isFinite(lat)) { // no TAF at this field: use the nearest TAF within ~40 NM, clearly labelled
-    const near = await getJ(`https://aviationweather.gov/api/data/taf?bbox=${(lat - .7).toFixed(2)},${(lon - .8).toFixed(2)},${(lat + .7).toFixed(2)},${(lon + .8).toFixed(2)}&format=json`, 300e3);
-    let best = null; for (const t of near) { const d = hav({ lat, lon }, { lat: t.lat, lon: t.lon }); if (d < 40 && (!best || d < best.d)) best = { t, d }; }
-    if (best) { taf = best.t; tafNear = Math.round(best.d); } }
-  let apd = null; try { const d = await dtppIndex(); if (d.idx[id]) apd = { cycle: d.cycle, pdf: d.idx[id], url: `https://aeronav.faa.gov/d-tpp/${d.cycle}/${d.idx[id]}` }; } catch {}
-  return { id, name: a.name || m?.name || id, lat, lon, elev: a.elev ?? m?.elev, runways: a.runways || [], metar: m, taf, tafNear, apd };
+  const A = 'https://aviationweather.gov/api/data/';
+  // each piece fails on its own: a dead TAF endpoint must not blank the METAR, and fallback weather is age-capped
+  const [metR, aptR, tafR] = await Promise.allSettled([getJ(`${A}metar?ids=${id}&format=json`, 120e3, MAX_STALE.spotWx), getJ(`${A}airport?ids=${id}&format=json`, 864e5), getJ(`${A}taf?ids=${id}&format=json`, 300e3, MAX_STALE.spotWx)]);
+  const ok = r => (r.status === 'fulfilled' && Array.isArray(r.value) ? r.value : []);
+  const a = ok(aptR)[0] || {}, m = ok(metR)[0] || null, lat = +(a.lat ?? m?.lat), lon = +(a.lon ?? m?.lon);
+  let taf = ok(tafR)[0] || null, tafNear = false, tafError = tafR.status === 'rejected';
+  if (!taf && !tafError && isFinite(lat)) { // no TAF at this field: use the nearest TAF within ~40 NM, clearly labelled
+    try { const near = await getJ(`${A}taf?bbox=${(lat - .7).toFixed(2)},${(lon - .8).toFixed(2)},${(lat + .7).toFixed(2)},${(lon + .8).toFixed(2)}&format=json`, 300e3, MAX_STALE.spotWx);
+      let best = null; for (const t of near) { const d = hav({ lat, lon }, { lat: t.lat, lon: t.lon }); if (d < 40 && (!best || d < best.d)) best = { t, d }; }
+      if (best) { taf = best.t; tafNear = Math.round(best.d); } } catch { tafError = true; } }
+  let apd = null; try { const d = await dtppIndex(); if (d.idx[id]) apd = { cycle: d.cycle, from: d.from, pdf: d.idx[id], url: `https://aeronav.faa.gov/d-tpp/${d.cycle}/${d.idx[id]}` }; } catch {}
+  return { id, name: a.name || m?.name || id, lat, lon, elev: a.elev ?? m?.elev, runways: a.runways || [], metar: m, metarError: metR.status === 'rejected', taf, tafNear, tafError, apd, serverTime: Date.now() };
 }
 const BOOT = Date.now().toString(36), VERSION = process.env.RENDER_GIT_COMMIT || BOOT;
 let plan = null; try { plan = JSON.parse(fs.readFileSync(PLAN_FILE, 'utf8')); } catch {}
 function currentPlan() { if (plan && Date.now() > plan.expires) { plan = null; try { fs.unlinkSync(PLAN_FILE); } catch {} } return plan; }
 function savePlan(p) { plan = p; fs.writeFileSync(PLAN_FILE, JSON.stringify(p)); }
+// IEM publishes the valid time of the current n0q composite next to the image. If that lookup fails we fall back to our fetch time.
+async function radarProductTime() {
+  try { return await fx('https://mesonet.agron.iastate.edu/data/gis/images/4326/USCOMP/n0q_0.json', { timeout: 6000, retries: 0 }, async r => { if (!r.ok) return 0; const j = await r.json(); const t = Date.parse(j?.meta?.valid || j?.valid || ''); return isFinite(t) && t <= Date.now() + 10 * MIN ? t : 0; }); }
+  catch { return 0; }
+}
+const outage = (what, f, e) => ({ outage: true, error: `${what} unavailable: no usable data from the upstream feed`, detail: e.message, lastOk: iso(f.lastOk), serverTime: Date.now() });
+function feedHealth() {
+  const now = Date.now(), out = {}; let ok = true;
+  for (const [n, f] of Object.entries(feeds)) {
+    if (n === 'plan_upstream' && !UP) { out[n] = { status: 'disabled' }; continue; }
+    const age = f.lastOk ? sec(now - f.lastOk) : null, stale = f.lastOk ? now - f.lastOk > STALE_AFTER[n] : false;
+    // feeds are fetched on demand, so with no display connected they sit at "idle"/"stale" without anything being wrong
+    const status = !f.lastOk ? (f.err ? 'error' : 'idle') : stale ? (f.lastErrAt > f.lastOk ? 'error' : 'stale') : 'ok';
+    if (status === 'error') ok = false;
+    out[n] = { status, lastOk: iso(f.lastOk), ageSec: age, stale, staleAfterSec: STALE_AFTER[n] / 1000, lastError: f.err, lastErrorAt: iso(f.lastErrAt) };
+  }
+  return { ok, t: now, version: VERSION, uptimeSec: sec(process.uptime() * 1000), cache: { entries: cache.size, bytes: cacheBytes }, feeds: out };
+}
 // ---------- HTTP ----------
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.geojson': 'application/json', '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
 const json = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
-const body = req => new Promise((ok, no) => { let b = []; let n = 0; req.on('data', d => { n += d.length; if (n > 2e6) { no(new Error('too big')); req.destroy(); } else b.push(d); }); req.on('end', () => ok(Buffer.concat(b).toString())); });
+const body = req => new Promise((ok, no) => { let b = []; let n = 0; req.on('error', no); req.on('data', d => { n += d.length; if (n > 2e6) { no(new Error('too big')); req.destroy(); } else b.push(d); }); req.on('end', () => ok(Buffer.concat(b).toString())); });
 function extractText(raw, ct) { // JSON / form / plain / raw MIME
   if (/json/.test(ct)) { try { const j = JSON.parse(raw); return [j.subject, j.plain, j.text, j.body, j.html, j.route, j.TextBody, j.Subject, j.HtmlBody, j.headers?.subject, j.envelope && '', j.raw].filter(Boolean).join('\n'); } catch {} }
   if (/x-www-form-urlencoded/.test(ct)) { const q = new URLSearchParams(raw); return ['subject', 'plain', 'text', 'body-plain', 'body', 'stripped-text', 'html', 'route'].map(k => q.get(k)).filter(Boolean).join('\n'); }
@@ -148,28 +229,38 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x'), p = u.pathname;
   try {
     if (p === '/api/ping') return json(res, 200, { ok: true, t: Date.now() });
-    if (p === '/api/metars') { const m = await metars(); res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end(JSON.stringify({ updated: m.updated, count: m.count, stations: m.stations.map(s => [s.id, s.la, s.lo, s.c, s.m, s.t]) })); }
-    if (p === '/api/metar') { const id = (u.searchParams.get('id') || '').toUpperCase(); const s = (await metars()).stations.find(x => x.id === id); return json(res, s ? 200 : 404, s || {}); }
+    if (p === '/health/feeds') return json(res, 200, feedHealth());
+    if (p === '/api/metars') { let m; try { m = await metars(); } catch (e) { return json(res, 503, outage('METARs', feeds.metars, e)); }
+      const now = Date.now(), age = sec(now - m.t), obsAge = m.v.medObs ? sec(now - m.v.medObs) : null;
+      // "updated"/"fetchedAt" = last SUCCESSFUL NOAA fetch, never the time fallback data was re-served
+      return json(res, 200, { updated: iso(m.t), fetchedAt: iso(m.t), ageSec: age, fallback: m.stale, stale: m.stale || age > STALE_AFTER.metars / 1000 || (obsAge != null && obsAge > 5400), staleAgeSec: m.stale ? age : 0, medianObsAgeSec: obsAge, serverTime: now, count: m.v.count, stations: m.v.stations.map(s => [s.id, s.la, s.lo, s.c, s.m, s.t]) }); }
+    if (p === '/api/metar') { const id = (u.searchParams.get('id') || '').toUpperCase(); let m; try { m = await metars(); } catch (e) { return json(res, 503, outage('METARs', feeds.metars, e)); }
+      const s = m.v.stations.find(x => x.id === id); return json(res, s ? 200 : 404, s ? { ...s, fetchedAt: iso(m.t), fallback: m.stale } : {}); }
     if (p === '/api/radar') { // IEM NEXRAD n0q composite, EPSG:4326 over CONUS, proxied + cached 4 min
       let bb = [-127, 22, -64, 52], RW = 3150, RH = 1500; const qb = (u.searchParams.get('bbox') || '').split(',').map(Number);
-      if (qb.length === 4 && qb.every(isFinite) && qb[2] > qb[0] && qb[3] > qb[1]) { bb = [Math.max(-130, qb[0]), Math.max(18, qb[1]), Math.min(-60, qb[2]), Math.min(55, qb[3])].map(v => +v.toFixed(2)); RW = Math.min(2400, Math.max(200, +u.searchParams.get('w') || 1600)); RH = Math.min(2400, Math.max(200, Math.round(RW * (bb[3] - bb[1]) / (bb[2] - bb[0])))); }
-      const img = await cached('radar' + bb + RW, 240e3, async () => { const r = await fetch(`https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&LAYERS=nexrad-n0q-900913&STYLES=&SRS=EPSG:4326&BBOX=${bb}&WIDTH=${RW}&HEIGHT=${RH}&FORMAT=image/png&TRANSPARENT=true`, { headers: UA }); if (!r.ok) throw new Error('iem ' + r.status); return { b: Buffer.from(await r.arrayBuffer()), t: new Date().toISOString() }; });
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Radar-Time': img.t }); return res.end(img.b); }
+      if (qb.length === 4 && qb.every(isFinite) && qb[2] > qb[0] && qb[3] > qb[1]) { bb = [Math.max(-130, qb[0]), Math.max(18, qb[1]), Math.min(-60, qb[2]), Math.min(55, qb[3])].map(v => +v.toFixed(2)); RW = Math.min(2400, Math.max(200, Math.round((+u.searchParams.get('w') || 1600) / 100) * 100)); RH = Math.min(2400, Math.max(200, Math.round(RW * (bb[3] - bb[1]) / (bb[2] - bb[0])))); }
+      let img; try { img = await cachedMeta('radar' + bb + RW, 240e3, tracked('radar', async () => {
+        const [b, product] = await Promise.all([
+          fx(`https://mesonet.agron.iastate.edu/cgi-bin/wms/nexrad/n0q.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&LAYERS=nexrad-n0q-900913&STYLES=&SRS=EPSG:4326&BBOX=${bb}&WIDTH=${RW}&HEIGHT=${RH}&FORMAT=image/png&TRANSPARENT=true`, { timeout: 25000 }, async r => { if (!r.ok) throw new Error('iem ' + r.status); return asBuf(r); }),
+          radarProductTime()]);
+        return { b, product }; }), MAX_STALE.radar); } catch (e) { return json(res, 503, outage('Radar', feeds.radar, e)); }
+      // X-Radar-Time is the IEM composite's own valid time when IEM reports it, else the last successful server fetch
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Radar-Time': iso(img.v.product || img.t), 'X-Radar-Time-Source': img.v.product ? 'product' : 'fetch', 'X-Radar-Fetched': iso(img.t), 'X-Radar-Age': String(sec(Date.now() - img.t)), 'X-Radar-Stale': img.stale ? '1' : '0', 'X-Server-Time': String(Date.now()) }); return res.end(img.v.b); }
     if (p === '/api/spot') { const id = (u.searchParams.get('id') || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); return json(res, 200, await spot(id)); }
     if (p === '/api/apd') { const id = (u.searchParams.get('id') || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); const d = await dtppIndex(); if (!d.idx[id]) return json(res, 404, { error: 'no FAA airport diagram' });
-      const b = await cached('apd' + id + d.cycle, 864e5, async () => { const r = await fetch(`https://aeronav.faa.gov/d-tpp/${d.cycle}/${d.idx[id]}`, { headers: UA }); if (!r.ok) throw new Error('dtpp ' + r.status); return Buffer.from(await r.arrayBuffer()); });
-      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Cache-Control': 'public, max-age=86400' }); return res.end(b); }
+      const b = await cached('apd' + id + d.cycle, 864e5, () => fx(`https://aeronav.faa.gov/d-tpp/${d.cycle}/${d.idx[id]}`, { timeout: 30000 }, async r => { if (!r.ok) throw new Error('dtpp ' + r.status); return asBuf(r); }));
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Cache-Control': 'public, max-age=86400', 'X-DTPP-Cycle': d.cycle }); return res.end(b); }
     if (p === '/api/aerial') { const la = +u.searchParams.get('lat'), lo = +u.searchParams.get('lon'), sp = Math.min(.1, Math.max(.005, +u.searchParams.get('span') || .025));
-      if (!isFinite(la) || !isFinite(lo)) return json(res, 400, {}); const dx = sp / Math.cos(la * Math.PI / 180) * 4 / 3;
+      if (!isFinite(la) || !isFinite(lo) || Math.abs(la) > 85 || Math.abs(lo) > 180) return json(res, 400, {}); const dx = sp / Math.cos(la * Math.PI / 180) * 4 / 3;
       const url = `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/export?bbox=${lo - dx},${la - sp},${lo + dx},${la + sp}&bboxSR=4326&imageSR=3857&size=1600,1200&format=jpg&f=image`;
-      const b = await cached(url, 864e5, async () => { const r = await fetch(url, { headers: UA }); if (!r.ok) throw new Error('usgs ' + r.status); return Buffer.from(await r.arrayBuffer()); });
+      const b = await cached(url, 864e5, () => fx(url, { timeout: 30000 }, async r => { if (!r.ok || !/image/.test(r.headers.get('content-type') || '')) throw new Error('usgs ' + r.status); return asBuf(r); }));
       res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' }); return res.end(b); }
     if (p === '/api/plan' && req.method === 'GET') { let pl = currentPlan(), boot = BOOT;
-      if (UP) try { const j = await cached('up', 30e3, async () => (await fetch(UP + '/api/plan', { headers: UA })).json()); if (j.plan && (!pl || (j.plan.received || 0) >= (pl.received || 0))) { pl = j.plan; boot = 'up-' + j.boot; } } catch {}
+      if (UP) try { const j = await cached('up', 30e3, tracked('plan_upstream', () => fx(UP + '/api/plan', { timeout: 8000 }, async r => { if (!r.ok) throw new Error('upstream ' + r.status); return r.json(); })), MAX_STALE.upstream); if (j.plan && !(j.plan.expires < Date.now()) && (!pl || (j.plan.received || 0) >= (pl.received || 0))) { pl = j.plan; boot = 'up-' + j.boot; } } catch {}
       return json(res, 200, { plan: pl, boot, version: VERSION }); }
     if (p === '/api/clouds') { // GOES-East ABI band 13 (10.3 um IR) CONUS from IEM, EPSG:4326, cached 5 min
-      const img = await cached('clouds', 300e3, async () => { const r = await fetch('https://mesonet.agron.iastate.edu/cgi-bin/wms/goes_east.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&LAYERS=conus_ch13&STYLES=&SRS=EPSG:4326&BBOX=-135,18,-58,55&WIDTH=2310&HEIGHT=1110&FORMAT=image/png&TRANSPARENT=true', { headers: UA }); if (!r.ok) throw new Error('iem ' + r.status); return { b: Buffer.from(await r.arrayBuffer()), t: new Date().toISOString() }; });
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Time': img.t }); return res.end(img.b); }
+      let img; try { img = await cachedMeta('clouds', 300e3, tracked('clouds', () => fx('https://mesonet.agron.iastate.edu/cgi-bin/wms/goes_east.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&LAYERS=conus_ch13&STYLES=&SRS=EPSG:4326&BBOX=-135,18,-58,55&WIDTH=2310&HEIGHT=1110&FORMAT=image/png&TRANSPARENT=true', { timeout: 25000 }, async r => { if (!r.ok) throw new Error('iem ' + r.status); return { b: await asBuf(r) }; })), MAX_STALE.clouds); } catch (e) { return json(res, 503, outage('Clouds', feeds.clouds, e)); }
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Time': iso(img.t), 'X-Age': String(sec(Date.now() - img.t)), 'X-Stale': img.stale ? '1' : '0' }); return res.end(img.v.b); }
     if (p === '/api/version') return json(res, 200, { version: VERSION, boot: BOOT });
     if (p === '/api/plan' && req.method === 'DELETE') { if (KEY && u.searchParams.get('key') !== KEY) return json(res, 403, { error: 'bad key' }); plan = null; try { fs.unlinkSync(PLAN_FILE); } catch {} return json(res, 200, { ok: true }); }
     if ((p === '/api/plan' || p === '/api/inbound') && req.method === 'POST') {
@@ -180,11 +271,13 @@ const server = http.createServer(async (req, res) => {
       catch (e) { return json(res, p === '/api/inbound' ? 200 : 422, { ok: false, error: e.message }); }
     }
     let f = p === '/' ? '/index.html' : p === '/plan' ? '/plan.html' : p;
-    f = path.normalize(path.join(PUB, f)); if (!f.startsWith(PUB)) return json(res, 403, {});
+    f = path.normalize(path.join(PUB, f)); if (!f.startsWith(PUB + path.sep)) return json(res, 403, {});
     fs.readFile(f, (e, d) => { if (e) return json(res, 404, { error: 'not found' });
       res.writeHead(200, { 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream', 'Cache-Control': /\.(jpg|webp|png|geojson)$/.test(f) ? 'public, max-age=86400' : 'no-cache' }); res.end(d); });
-  } catch (e) { json(res, 502, { error: e.message }); }
+  } catch (e) { if (!res.headersSent) json(res, 502, { error: e.message }); else res.end(); }
 });
-setTimeout(() => dtppIndex().catch(() => {}), 2000); // warm FAA d-TPP index so the first spotlight is instant
-server.listen(PORT, HOST, () => console.log(`SkyDeck Orbit → http://${HOST}:${PORT}`));
-module.exports = { parsePlan };
+if (require.main === module) {
+  setTimeout(() => dtppIndex().catch(() => {}), 2000); // warm FAA d-TPP index so the first spotlight is instant
+  server.listen(PORT, HOST, () => console.log(`SkyDeck Orbit → http://${HOST}:${PORT}`));
+}
+module.exports = { parsePlan, parseTime, server, cachedMeta, feedHealth };
